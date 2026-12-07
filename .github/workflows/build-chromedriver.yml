@@ -107,7 +107,7 @@ jobs:
         working-directory: chromium/src
         run: |
           gn gen out/Release --args='is_debug=false is_component_build=false symbol_level=0 dcheck_always_on=false'
-          autoninja -C out/Release chromedriver
+          autoninja -C out/Release chrome/test/chromedriver:chromedriver
           out/Release/chromedriver --version
           df -h .
 
