@@ -1,0 +1,153 @@
+name: Build patched chromedriver
+
+on:
+  workflow_dispatch:
+    inputs:
+      changes:
+        description: 'Gerrit CLs, space-separated; append /N to pin a patchset (e.g. "8756131 8756753/2")'
+        required: true
+        default: '8756131 8756753'
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+    steps:
+      - name: Resolve CLs to patchset and parent commit
+        id: resolve
+        env:
+          CHANGES: ${{ inputs.changes }}
+        run: |
+          matrix='[]'
+          for spec in $CHANGES; do
+            change=${spec%%/*}
+            patchset=""
+            [[ $spec == */* ]] && patchset=${spec#*/}
+            entry=$(curl -sfL "https://chromium-review.googlesource.com/changes/chromium%2Fsrc~$change?o=ALL_REVISIONS&o=ALL_COMMITS" \
+              | tail -n +2 \
+              | jq -c --arg ps "$patchset" '
+                  .revisions | to_entries
+                  | map(select($ps == "" or (.value._number | tostring) == $ps))
+                  | max_by(.value._number) // error("patchset \($ps) not found")
+                  | {patchset: .value._number, revision: .key,
+                     parent: .value.commit.parents[0].commit, subject: .value.commit.subject}')
+            matrix=$(jq -c --argjson e "$entry" --arg c "$change" '. + [$e + {change: $c}]' <<<"$matrix")
+          done
+          jq . <<<"$matrix"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    name: CL ${{ matrix.change }} patchset ${{ matrix.patchset }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    env:
+      CHANGE: ${{ matrix.change }}
+      PATCHSET: ${{ matrix.patchset }}
+      REVISION: ${{ matrix.revision }}
+      PARENT: ${{ matrix.parent }}
+      SUBJECT: ${{ matrix.subject }}
+      TAG: cl${{ matrix.change }}-ps${{ matrix.patchset }}
+    steps:
+      - name: Remove preinstalled software
+        run: |
+          df -h / /mnt
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/share/swift \
+            /usr/local/lib/android \
+            /usr/local/.ghcup \
+            /usr/local/share/powershell \
+            /usr/lib/jvm \
+            /opt/ghc \
+            /opt/hostedtoolcache
+          sudo docker image prune --all --force
+          df -h / /mnt
+
+      - name: Pool free space from / and /mnt
+        uses: easimon/maximize-build-space@fc881a613ad2a34aca9c9624518214ebc21dfc0c # v10
+        with:
+          root-reserve-mb: 6144
+          swap-size-mb: 8192
+
+      - name: Fetch depot_tools
+        run: |
+          git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$GITHUB_WORKSPACE/depot_tools"
+          echo "$GITHUB_WORKSPACE/depot_tools" >> "$GITHUB_PATH"
+
+      - name: Sync Chromium at the CL's parent commit
+        run: |
+          mkdir chromium && cd chromium
+          cat > .gclient <<'EOF'
+          solutions = [{
+            "name": "src",
+            "url": "https://chromium.googlesource.com/chromium/src.git",
+            "managed": False,
+            "custom_deps": {},
+            "custom_vars": {},
+          }]
+          target_os = ["linux"]
+          EOF
+          gclient sync --no-history --nohooks --revision "src@$PARENT"
+          df -h .
+
+      - name: Apply CL patch
+        working-directory: chromium/src
+        run: |
+          curl -sfL "https://chromium-review.googlesource.com/changes/chromium%2Fsrc~$CHANGE/revisions/$REVISION/patch" \
+            | base64 -d > "$RUNNER_TEMP/$TAG.patch"
+          git apply --stat "$RUNNER_TEMP/$TAG.patch"
+          git apply "$RUNNER_TEMP/$TAG.patch"
+
+      - name: Run gclient hooks
+        working-directory: chromium
+        run: |
+          gclient runhooks
+          df -h .
+
+      - name: Build chromedriver
+        working-directory: chromium/src
+        run: |
+          gn gen out/Release --args='is_debug=false is_component_build=false symbol_level=0 dcheck_always_on=false'
+          autoninja -C out/Release chromedriver
+          out/Release/chromedriver --version
+          df -h .
+
+      - name: Package
+        working-directory: chromium/src
+        run: |
+          echo "CHROME_VERSION=$(. chrome/VERSION && echo "$MAJOR.$MINOR.$BUILD.$PATCH")" >> "$GITHUB_ENV"
+          pkg="$RUNNER_TEMP/pkg/chromedriver-linux64"
+          mkdir -p "$pkg"
+          cp out/Release/chromedriver out/Release/LICENSE.chromedriver out/Release/THIRD_PARTY_NOTICES.chromedriver "$pkg/"
+          (cd "$RUNNER_TEMP/pkg" && zip -r "$RUNNER_TEMP/chromedriver-linux64-$TAG.zip" chromedriver-linux64)
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          assets=("$RUNNER_TEMP/chromedriver-linux64-$TAG.zip" "$RUNNER_TEMP/$TAG.patch")
+          notes=$(cat <<EOF
+          $SUBJECT
+
+          ChromeDriver built from [CL $CHANGE patchset $PATCHSET](https://chromium-review.googlesource.com/c/chromium/src/+/$CHANGE/$PATCHSET) applied to chromium/src@$PARENT ($CHROME_VERSION).
+
+          Matching Chrome for Testing: https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" --title "$TAG: $SUBJECT" --notes "$notes"
+          fi
