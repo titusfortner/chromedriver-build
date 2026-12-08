@@ -7,6 +7,10 @@ on:
         description: 'Gerrit CLs, space-separated; append /N to pin a patchset (e.g. "8756131 8756753/2")'
         required: true
         default: '8756131 8756753'
+      platforms:
+        description: 'Platforms, space-separated: linux64, mac-arm64'
+        required: true
+        default: 'linux64 mac-arm64'
 
 permissions:
   contents: read
@@ -21,8 +25,9 @@ jobs:
         id: resolve
         env:
           CHANGES: ${{ inputs.changes }}
+          PLATFORMS: ${{ inputs.platforms }}
         run: |
-          matrix='[]'
+          changes='[]'
           for spec in $CHANGES; do
             change=${spec%%/*}
             patchset=""
@@ -35,15 +40,20 @@ jobs:
                   | max_by(.value._number) // error("patchset \($ps) not found")
                   | {patchset: .value._number, revision: .key,
                      parent: .value.commit.parents[0].commit, subject: .value.commit.subject}')
-            matrix=$(jq -c --argjson e "$entry" --arg c "$change" '. + [$e + {change: $c}]' <<<"$matrix")
+            changes=$(jq -c --argjson e "$entry" --arg c "$change" '. + [$e + {change: $c}]' <<<"$changes")
           done
+          platforms=$(jq -cn --arg p "$PLATFORMS" '
+            {"linux64": {runner: "ubuntu-24.04", target_os: "linux"},
+             "mac-arm64": {runner: "macos-26", target_os: "mac"}} as $known
+            | [$p | splits(" +") | select(. != "") | {platform: .} + ($known[.] // error("unknown platform \(.)"))]')
+          matrix=$(jq -c --argjson p "$platforms" '[.[] as $c | $p[] | $c + .]' <<<"$changes")
           jq . <<<"$matrix"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
     needs: resolve
-    name: CL ${{ matrix.change }} patchset ${{ matrix.patchset }}
-    runs-on: ubuntu-24.04
+    name: CL ${{ matrix.change }} patchset ${{ matrix.patchset }} ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     permissions:
       contents: write
@@ -58,6 +68,8 @@ jobs:
       PARENT: ${{ matrix.parent }}
       SUBJECT: ${{ matrix.subject }}
       TAG: cl${{ matrix.change }}-ps${{ matrix.patchset }}
+      PLATFORM: ${{ matrix.platform }}
+      TARGET_OS: ${{ matrix.target_os }}
     steps:
       - name: Remove preinstalled software
         uses: justinthelaw/maximize-github-runner-space@bbaad53e5c844645ef54d9309adf96be46ab159e # v0.12.4
@@ -65,8 +77,10 @@ jobs:
           cleanup-profile: max
           skip-components: gh-cli
 
-      - name: Report disk space
-        run: df -h
+      - name: Report disk space and Xcode
+        run: |
+          df -h
+          if [ "$RUNNER_OS" = macOS ]; then xcodebuild -version; fi
 
       - name: Fetch depot_tools
         run: |
@@ -76,7 +90,7 @@ jobs:
       - name: Sync Chromium at the CL's parent commit
         run: |
           mkdir chromium && cd chromium
-          cat > .gclient <<'EOF'
+          cat > .gclient <<EOF
           solutions = [{
             "name": "src",
             "url": "https://chromium.googlesource.com/chromium/src.git",
@@ -84,7 +98,7 @@ jobs:
             "custom_deps": {},
             "custom_vars": {},
           }]
-          target_os = ["linux"]
+          target_os = ["$TARGET_OS"]
           EOF
           gclient sync --no-history --nohooks --revision "src@$PARENT"
           df -h .
@@ -115,27 +129,26 @@ jobs:
         working-directory: chromium/src
         run: |
           echo "CHROME_VERSION=$(. chrome/VERSION && echo "$MAJOR.$MINOR.$BUILD.$PATCH")" >> "$GITHUB_ENV"
-          pkg="$RUNNER_TEMP/pkg/chromedriver-linux64"
+          pkg="$RUNNER_TEMP/pkg/chromedriver-$PLATFORM"
           mkdir -p "$pkg"
           cp out/Release/chromedriver out/Release/LICENSE.chromedriver out/Release/THIRD_PARTY_NOTICES.chromedriver "$pkg/"
-          (cd "$RUNNER_TEMP/pkg" && zip -r "$RUNNER_TEMP/chromedriver-linux64-$TAG.zip" chromedriver-linux64)
+          (cd "$RUNNER_TEMP/pkg" && zip -r "$RUNNER_TEMP/chromedriver-$PLATFORM-$TAG.zip" "chromedriver-$PLATFORM")
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          assets=("$RUNNER_TEMP/chromedriver-linux64-$TAG.zip" "$RUNNER_TEMP/$TAG.patch")
+          assets=("$RUNNER_TEMP/chromedriver-$PLATFORM-$TAG.zip" "$RUNNER_TEMP/$TAG.patch")
           notes=$(cat <<EOF
           $SUBJECT
 
           ChromeDriver built from [CL $CHANGE patchset $PATCHSET](https://chromium-review.googlesource.com/c/chromium/src/+/$CHANGE/$PATCHSET) applied to chromium/src@$PARENT ($CHROME_VERSION).
 
-          Matching Chrome for Testing: https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip
+          Matching Chrome for Testing $CHROME_VERSION:
+          - linux64: https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip
+          - mac-arm64: https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/mac-arm64/chrome-mac-arm64.zip
           EOF
           )
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${assets[@]}" --clobber
-          else
-            gh release create "$TAG" "${assets[@]}" --title "$TAG: $SUBJECT" --notes "$notes"
-          fi
+          gh release create "$TAG" --title "$TAG: $SUBJECT" --notes "$notes" || gh release edit "$TAG" --notes "$notes"
+          gh release upload "$TAG" "${assets[@]}" --clobber
